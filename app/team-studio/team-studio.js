@@ -182,12 +182,12 @@ function Composer({ enabled, onJob }) {
   );
 }
 
-function History({ jobs, error }) {
+function History({ jobs, error, archiving, loadOlder, loadingOlder }) {
   return (
     <section className={styles.history} aria-labelledby="history">
       <div className={styles.historyHeading}>
         <h2 id="history">Your generations</h2>
-        <p className={styles.muted}>Kie.ai keeps generated files for 14 days. Save the ones you want to keep.</p>
+        <p className={styles.muted}> {archiving ? 'Finished files are saved to your private archive.' : 'Kie.ai keeps generated files for 14 days. Save the ones you want to keep.'}</p>
       </div>
       {error && <p className={styles.error} role="status">{error}</p>}
       {!jobs.length && <div className={styles.empty}>Your images and videos will appear here.</div>}
@@ -198,6 +198,9 @@ function History({ jobs, error }) {
               <span className={styles.status}>{stateLabels[job.state]}</span></div>
             <p className={styles.prompt}>{job.prompt}</p>
             {job.message && <p className={styles.muted}>{job.message}</p>}
+            {job.archiveState === 'pending' && <p className={styles.muted}>Saving to your archive</p>}
+            {job.archiveState === 'saved' && <p className={styles.muted}>Saved to your archive</p>}
+            {job.archiveState === 'expired' && <p className={styles.muted}>The source file expired before it could be archived.</p>}
             {job.outputs.map((url) => (
               <div className={styles.asset} key={url}>
                 {job.mode === 'video' ? <video src={url} controls playsInline preload="none" /> :
@@ -210,6 +213,9 @@ function History({ jobs, error }) {
           </article>
         ))}
       </div>
+      {loadOlder && <button className={styles.textButton} type="button" disabled={loadingOlder} onClick={loadOlder}>
+        {loadingOlder ? 'Loading…' : 'Load older generations'}
+      </button>}
     </section>
   );
 }
@@ -217,6 +223,12 @@ function History({ jobs, error }) {
 export default function TeamStudio() {
   const [session, setSession] = useState(null);
   const [jobs, setJobs] = useState([]);
+  const [olderJobs, setOlderJobs] = useState([]);
+  const [firstCursor, setFirstCursor] = useState(null);
+  const [olderCursor, setOlderCursor] = useState(undefined);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [olderError, setOlderError] = useState('');
+  const historyOwner = useRef(null);
   const [credits, setCredits] = useState(null);
   const [settings, setSettings] = useState(false);
   const [error, setError] = useState('');
@@ -224,7 +236,10 @@ export default function TeamStudio() {
   const user = session?.user;
 
   useEffect(() => {
-    call('session').then(setSession).catch((failure) => setError(failure.message));
+    call('session').then((data) => {
+      historyOwner.current = data.user?.email || null;
+      setSession(data);
+    }).catch((failure) => setError(failure.message));
   }, []);
 
   useEffect(() => {
@@ -237,9 +252,10 @@ export default function TeamStudio() {
     }
     async function sync() {
       try {
-        const { jobs: recent } = await call('jobs');
+        const { jobs: recent, nextCursor } = await call('jobs');
         if (stopped) return;
         setJobs(recent);
+        setFirstCursor(nextCursor);
         const pending = recent.filter((job) => active.has(job.state));
         if (user.hasKey && pending.length) {
           const toRefresh = Array.from({ length: Math.min(3, pending.length) }, (_, index) => pending[(cursor + index) % pending.length]);
@@ -255,8 +271,10 @@ export default function TeamStudio() {
         setHistoryError('');
       } catch (failure) {
         if (stopped) return;
-        if (failure.status === 401) setSession((current) => ({ ...current, user: null }));
-        else setHistoryError(failure.message);
+        if (failure.status === 401) {
+          historyOwner.current = null;
+          setSession((current) => ({ ...current, user: null }));
+        } else setHistoryError(failure.message);
       } finally {
         if (!stopped) timer = setTimeout(sync, 8500);
       }
@@ -269,7 +287,13 @@ export default function TeamStudio() {
   }, [user]);
 
   function login(nextUser) {
+    historyOwner.current = nextUser.email;
     setJobs([]);
+    setOlderJobs([]);
+    setFirstCursor(null);
+    setOlderCursor(undefined);
+    setLoadingOlder(false);
+    setOlderError('');
     setCredits(null);
     setSettings(!nextUser.hasKey);
     setError('');
@@ -280,12 +304,32 @@ export default function TeamStudio() {
   async function logout() {
     try {
       await call('logout', {});
+      historyOwner.current = null;
       setSession((current) => ({ ...current, user: null }));
       setJobs([]);
       setCredits(null);
       setError('');
     } catch (failure) {
       setError(failure.message);
+    }
+  }
+
+  const historyCursor = olderCursor === undefined ? firstCursor : olderCursor;
+  async function loadOlder() {
+    const owner = historyOwner.current;
+    setLoadingOlder(true);
+    setOlderError('');
+    try {
+      const page = await call(`jobs?before=${encodeURIComponent(historyCursor)}`);
+      if (owner !== historyOwner.current) return;
+      const seen = new Map(jobs.map((job) => [job.id, job]));
+      setOlderJobs((previous) => [...new Map([...seen, ...previous.map((job) => [job.id, job]),
+        ...page.jobs.map((job) => [job.id, job])]).values()]);
+      setOlderCursor(page.nextCursor);
+    } catch (failure) {
+      if (owner === historyOwner.current) setOlderError(failure.message);
+    } finally {
+      if (owner === historyOwner.current) setLoadingOlder(false);
     }
   }
 
@@ -312,7 +356,10 @@ export default function TeamStudio() {
           }} />}
           <Composer enabled={user.hasKey} onJob={(job) => setJobs((current) => [job, ...current.filter((item) => item.id !== job.id)])} />
         </div>
-        <History jobs={jobs} error={historyError} />
+        <History jobs={[...new Map([...olderJobs, ...jobs].map((job) => [job.id, job])).values()]
+          .sort((a, b) => b.created - a.created || b.id.localeCompare(a.id))}
+          error={olderError || historyError} archiving={session.archiving}
+          loadOlder={historyCursor ? loadOlder : null} loadingOlder={loadingOlder} />
       </div>
     </main>
   );

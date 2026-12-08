@@ -116,6 +116,9 @@
     }
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.1186.0",
+    "@aws-sdk/lib-storage": "^3.1186.0",
+    "@aws-sdk/s3-request-presigner": "^3.1186.0",
     "ai-agent": "file:./packages/Open-Poe-AI/packages/agents",
     "axios": "^1.7.0",
     "next": "^15.5.29",

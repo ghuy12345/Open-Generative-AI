@@ -3,7 +3,10 @@ import {
   assertConfigured, createUser, passwordHash, passwordMatches, readKey, saveKey, secretMatches,
   sessionUser, signIn, signOut, store, withinLimit,
 } from '@/lib/kie-studio/store.mjs';
-import { createTask, getCredits, modelInput, ProviderError, taskStatus, uploadReference } from '@/lib/kie-studio/provider.mjs';
+import { createTask, getCredits, modelInput, ProviderError, uploadReference } from '@/lib/kie-studio/provider.mjs';
+
+import { archiveEnabled, archiveLink, archivedIndexes, archiveWindow } from '@/lib/kie-studio/archive.mjs';
+import { ownedJob, pollJob } from '@/lib/kie-studio/jobs.mjs';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -94,27 +97,46 @@ function requireKey(user) {
   return readKey(user);
 }
 
-function ownedJob(user, id) {
-  return store().prepare('SELECT * FROM jobs WHERE user_id = ? AND id = ?').get(user.id, id);
-}
-
 function present(job, user) {
   const paused = ['queued', 'generating'].includes(job.state) && job.key_id !== user.key_id;
   const stale = job.state === 'submitting' && job.created < Date.now() - 120_000;
-  const expired = ['queued', 'generating'].includes(job.state) && job.created < Date.now() - 14 * 86_400_000;
+  const old = job.created < Date.now() - archiveWindow;
+  const expired = ['queued', 'generating'].includes(job.state) && old;
+  const providerUrls = JSON.parse(job.outputs);
+  const archive = job.state === 'completed' && archiveEnabled() ? archivedIndexes(user.id, job.id) : null;
+  const outputs = archive ? providerUrls.flatMap((url, index) => archive.has(index)
+    ? [`/api/team-studio/media?id=${job.id}&index=${index}`] : old ? [] : [url]) : providerUrls;
+  const archiveState = archive ? archive.size === providerUrls.length ? 'saved' : old ? 'expired' : 'pending' : null;
   return {
     id: job.id, mode: job.mode, prompt: job.prompt, created: job.created,
     state: stale || expired ? 'failed' : paused ? 'paused' : job.state,
     message: stale ? 'Submission could not be confirmed. Check your Kie.ai logs before retrying.'
       : expired ? 'This task is outside the Kie.ai retention window.'
       : paused ? 'Reconnect the Kie.ai key used for this task to resume it.' : job.message,
-    outputs: JSON.parse(job.outputs),
+    outputs, archiveState,
   };
 }
 
-function jobs(user) {
-  return store().prepare('SELECT * FROM jobs WHERE user_id = ? ORDER BY created DESC, id DESC LIMIT 50').all(user.id)
-    .map((job) => present(job, user));
+function jobs(user, cursor) {
+  let rows;
+  const db = store();
+  if (cursor) {
+    const [created, id] = cursor.split(':');
+    if (!/^\d{13}$/.test(created) || !uuid.test(id || '') || cursor !== `${created}:${id}`) {
+      throw new StudioError(400, 'Invalid history cursor.');
+    }
+    rows = db.prepare(`
+      SELECT * FROM jobs WHERE user_id = ? AND (created, id) < (?, ?)
+      ORDER BY created DESC, id DESC LIMIT 51
+    `).all(user.id, Number(created), id);
+  } else {
+    rows = db.prepare('SELECT * FROM jobs WHERE user_id = ? ORDER BY created DESC, id DESC LIMIT 51').all(user.id);
+  }
+  const last = rows[49];
+  return {
+    jobs: rows.slice(0, 50).map((job) => present(job, user)),
+    nextCursor: rows.length > 50 ? `${last.created}:${last.id}` : null,
+  };
 }
 
 async function readGeneration(request) {
@@ -150,7 +172,7 @@ async function submit(request, user) {
   const key = requireKey(user);
   const settings = await readGeneration(request);
   const { id, mode, prompt, reference } = settings;
-  const existing = ownedJob(user, id);
+  const existing = ownedJob(user.id, id);
   if (existing) return json({ job: present(existing, user) });
 
   const inserted = store().prepare(`
@@ -161,7 +183,7 @@ async function submit(request, user) {
   `).run(user.id, id, user.key_id, mode, prompt, Date.now(), user.id, user.key_id,
     Date.now() - 120_000, Date.now() - 2 * 60 * 60_000);
   if (!inserted.changes) {
-    const concurrent = ownedJob(user, id);
+    const concurrent = ownedJob(user.id, id);
     if (concurrent) return json({ job: present(concurrent, user) });
     throw new StudioError(429, 'Wait for a pending generation to finish before starting another.');
   }
@@ -179,37 +201,25 @@ async function submit(request, user) {
     store().prepare("UPDATE jobs SET state = 'failed', message = ? WHERE user_id = ? AND id = ?")
       .run(detail, user.id, id);
   }
-  return json({ job: present(ownedJob(user, id), user) });
+  return json({ job: present(ownedJob(user.id, id), user) });
 }
 
 async function refresh(request, user) {
   requireLimit(`refresh:${user.id}`, 30, 60_000);
   const { id } = await readBody(request, 1024, 'json') || {};
   if (typeof id !== 'string' || !uuid.test(id)) throw new StudioError(400, 'Invalid job ID.');
-  const job = ownedJob(user, id);
+  const job = ownedJob(user.id, id);
   if (!job) throw new StudioError(404, 'Job not found.');
   if (!['queued', 'generating'].includes(present(job, user).state)) return json({ job: present(job, user) });
-  const now = Date.now();
-  const claimed = store().prepare(`
-    UPDATE jobs SET next_poll = ? WHERE user_id = ? AND id = ?
-    AND next_poll <= ? AND state IN ('queued', 'generating')
-  `).run(now + 30_000, user.id, id, now);
-  if (!claimed.changes) return json({ job: present(ownedJob(user, id), user) });
-  try {
-    const status = await taskStatus(requireKey(user), job.provider_id);
-    store().prepare('UPDATE jobs SET state = ?, outputs = ?, message = ?, next_poll = ? WHERE user_id = ? AND id = ?')
-      .run(status.state, JSON.stringify(status.outputs), status.message, Date.now() + 8000, user.id, id);
-  } catch (error) {
-    const message = error instanceof ProviderError ? error.message : 'Status temporarily unavailable.';
-    store().prepare('UPDATE jobs SET message = ? WHERE user_id = ? AND id = ?').run(message, user.id, id);
-  }
-  return json({ job: present(ownedJob(user, id), user) });
+  await pollJob(user.id, id, job.provider_id, requireKey(user));
+  return json({ job: present(ownedJob(user.id, id), user) });
 }
 
 async function handle(request, context, write) {
   try {
     if (process.env.KIE_STUDIO_ONLY !== '1') return json({ error: 'Not found.' }, 404);
     assertConfigured();
+    const archiving = archiveEnabled();
     const { action } = await context.params;
     if (!write && action === 'health') return json({ status: 'ok' });
     if (write && request.headers.get('origin') !== process.env.STUDIO_ORIGIN) {
@@ -224,10 +234,21 @@ async function handle(request, context, write) {
     const user = sessionUser(request);
     if (action === 'session' && !write) {
       return json({ user: user ? { email: user.email, hasKey: Boolean(user.api_key) } : null,
-        registrationOpen: Boolean(process.env.STUDIO_INVITE_CODE) });
+        registrationOpen: Boolean(process.env.STUDIO_INVITE_CODE), archiving });
     }
     if (!user) throw new StudioError(401, 'Sign in to continue.');
-    if (!write && action === 'jobs') return json({ jobs: jobs(user) });
+    if (!write && action === 'jobs') return json(jobs(user, request.nextUrl.searchParams.get('before')));
+    if (!write && action === 'media') {
+      const id = request.nextUrl.searchParams.get('id') || '';
+      const index = request.nextUrl.searchParams.get('index') || '';
+      if (!archiving || !uuid.test(id) || !/^\d{1,4}$/.test(index) || !archivedIndexes(user.id, id).has(Number(index))) {
+        throw new StudioError(404, 'Archived media not found.');
+      }
+      return new NextResponse(null, { status: 302, headers: {
+        Location: await archiveLink(user.id, id, Number(index)),
+        'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer',
+      } });
+    }
     if (!write && action === 'balance') {
       requireLimit(`balance:${user.id}`, 10, 60_000);
       return json({ credits: await getCredits(requireKey(user)) });

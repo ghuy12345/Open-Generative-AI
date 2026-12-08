@@ -22,7 +22,26 @@ The deployment uses one app replica and one persistent SQLite volume. The built-
 ## Data and operation
 
 - Back up the `studio-data` volume and the encryption key. Use a consistent SQLite backup, such as a volume snapshot with the app stopped. Accounts, sessions, encrypted keys and job metadata live in this volume. Restore both the volume and the original encryption key together.
-- Kie.ai supplies the result URLs and keeps generated media for 14 days. Users can save the original files using **Open file**. Job history shows the most recent 50 entries per user. A key change pauses pending tasks created with the earlier key until that key is reconnected.
+- Kie.ai keeps generated media for 14 days. For a lasting gallery, configure the R2 archive below. Job history loads 50 entries at a time. A key change pauses pending tasks created with the earlier key until that key is reconnected.
 - The invite code is a shared enrollment secret for a known group. Rotate it or close registration after onboarding. The app does not send email or offer self-service password recovery.
 - Users can replace or disconnect their own provider key. There is no shared provider key or operator billing fallback. Provider calls are made server-side with the signed-in user's key.
 - Keep one app replica per SQLite volume. Long-running jobs stay with Kie.ai and are checked when the user returns. The deployment does not require a public webhook.
+
+
+## Private media archive on Cloudflare R2
+
+Create a dedicated **Standard** R2 bucket for Team Studio. Keep its public development URL and public custom domains disabled. Create an R2 **Object Read & Write** API token scoped to this specific bucket and enter the S3 credentials in Coolify's runtime environment variables.
+
+| Variable | Value |
+| --- | --- |
+| `STUDIO_R2_REQUIRED` | `1` for the client deployment, so incomplete storage configuration fails readiness. |
+| `STUDIO_R2_ACCOUNT_ID` | The Cloudflare account ID shown in the R2 S3 endpoint. |
+| `STUDIO_R2_BUCKET` | The private bucket name. |
+| `STUDIO_R2_ACCESS_KEY_ID` | The R2 S3 Access Key ID. |
+| `STUDIO_R2_SECRET_ACCESS_KEY` | The R2 S3 Secret Access Key. |
+| `STUDIO_R2_JURISDICTION` | Leave empty for a default bucket. Use `eu`, `us`, or `fedramp` for a jurisdiction-restricted bucket. |
+| `STUDIO_R2_SOURCE_HOSTS` | Optional comma-separated exact Kie.ai CDN hostnames if the provider adds a verified media host. |
+
+Restart after setting the variables. When archiving is configured, the server checks pending jobs while users are away and streams completed images and videos up to 200 MiB into R2. It retries failed transfers while Kie.ai still retains the file. Existing completed jobs within the source retention window are also eligible. Team Studio checks job ownership before issuing a five-minute download link. Use **Saved to your archive** on a completed job to verify the write and open the saved file to verify read access.
+
+Keep the SQLite backup and the bucket together. SQLite identifies who owns each archived file. Keep automatic expiration disabled for this bucket if the client expects permanent history.
