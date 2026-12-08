@@ -14,17 +14,15 @@ RUN npm ci
 # Build sub-packages
 FROM deps AS builder
 RUN npm run build:packages
-RUN npm run build
+RUN BUILD_STANDALONE=1 npm run build
 
 # Production runner
 FROM base AS runner
-ENV NODE_ENV=production
-COPY --chown=node:node --from=builder /app/.next ./.next
+ENV NODE_ENV=production HOSTNAME=0.0.0.0 PORT=3000
+COPY --chown=node:node --from=builder /app/.next/standalone ./
+COPY --chown=node:node --from=builder /app/.next/static ./.next/static
 COPY --from=builder /app/public ./public
-COPY --from=builder /app/node_modules ./node_modules
-COPY --from=builder /app/package.json ./package.json
-
 RUN mkdir -p /app/data && chown node:node /app/data
 USER node
 EXPOSE 3000
-CMD ["npm", "start"]
+CMD ["node", "server.js"]
