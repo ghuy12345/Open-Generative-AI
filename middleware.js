@@ -24,6 +24,20 @@ function addSecurityHeaders(response) {
 export function middleware(request) {
     const url = request.nextUrl;
 
+    if (process.env.KIE_STUDIO_ONLY === '1') {
+        if (url.pathname.startsWith('/api/team-studio/') || url.pathname === '/team-studio') {
+            const response = addSecurityHeaders(NextResponse.next());
+            response.headers.set('Referrer-Policy', 'no-referrer');
+            return response;
+        }
+        if (url.pathname.startsWith('/api/') || !['GET', 'HEAD'].includes(request.method)) {
+            return addSecurityHeaders(new NextResponse(null, { status: 404 }));
+        }
+        const studioUrl = url.clone();
+        studioUrl.pathname = '/team-studio';
+        return addSecurityHeaders(NextResponse.rewrite(studioUrl));
+    }
+
     // Catch requests to /api/workflow, /api/app, and /api/v1
     const isMuApi = url.pathname.startsWith('/api/workflow') ||
                     url.pathname.startsWith('/api/app') ||

@@ -4,3 +4,7 @@ node_modules
 dist
 release
 .git
+
+.studio-data/
+.env
+.env.*

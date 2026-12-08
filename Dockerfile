@@ -9,7 +9,7 @@ COPY . .
 RUN for d in packages/Vibe-Workflow/packages/workflow-builder packages/Open-Poe-AI/packages/agents packages/Open-AI-Design-Agent/packages/design-agent; do \
       [ -f "$d/package.json" ] || { echo "ERROR: $d is missing. Submodules are not initialized. Run: git submodule update --init --recursive (or clone with --recurse-submodules), then rebuild." >&2; exit 1; }; \
     done
-RUN npm install
+RUN npm ci
 
 # Build sub-packages
 FROM deps AS builder
@@ -19,10 +19,12 @@ RUN npm run build
 # Production runner
 FROM base AS runner
 ENV NODE_ENV=production
-COPY --from=builder /app/.next ./.next
+COPY --chown=node:node --from=builder /app/.next ./.next
 COPY --from=builder /app/public ./public
 COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/package.json ./package.json
 
+RUN mkdir -p /app/data && chown node:node /app/data
+USER node
 EXPOSE 3000
 CMD ["npm", "start"]

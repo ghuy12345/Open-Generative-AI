@@ -512,6 +512,8 @@ npm run start
 
 ### Run with Docker
 
+For an invite-only hosted studio where each user brings their own Kie.ai key, see [Team Studio on Coolify](docs/kie-coolify.md).
+
 The image builds from the submodule packages, so clone with submodules first. Without them, `docker compose up --build` stops with `failed to solve: lstat /packages/Vibe-Workflow/packages/workflow-builder: no such file or directory`.
 
 ```bash

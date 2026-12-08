@@ -1,0 +1,25 @@
+services:
+  studio:
+    build: .
+    init: true
+    environment:
+      NODE_ENV: production
+      KIE_STUDIO_ONLY: "1"
+      STUDIO_ORIGIN: ${STUDIO_ORIGIN:?Set the public HTTPS origin}
+      STUDIO_ENCRYPTION_KEY: ${STUDIO_ENCRYPTION_KEY:?Set a persistent encryption key}
+      STUDIO_INVITE_CODE: ${STUDIO_INVITE_CODE:-}
+      STUDIO_DATA_DIR: /app/data
+    expose:
+      - "3000"
+    volumes:
+      - studio-data:/app/data
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/team-studio/health').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    restart: unless-stopped
+
+volumes:
+  studio-data:
